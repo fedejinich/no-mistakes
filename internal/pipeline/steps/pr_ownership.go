@@ -20,6 +20,14 @@ const (
 
 var prAppendixMarkerPattern = regexp.MustCompile(`(?i)<!--\s*/?\s*` + prAppendixNamespace)
 
+func escapePRAppendixMarkers(s string) string {
+	return prAppendixMarkerPattern.ReplaceAllStringFunc(s, func(marker string) string {
+		// Break the namespace without rewriting ordinary mentions of its name.
+		i := strings.LastIndex(marker, "-")
+		return marker[:i] + "\\" + marker[i:]
+	})
+}
+
 func hasPRAppendixMarkers(body string) bool {
 	return prAppendixMarkerPattern.MatchString(body)
 }
@@ -119,11 +127,7 @@ func wrapPRAppendix(appendix string) string {
 func composeOwnedPRContent(parts prOwnedBody, title, appendix string, bodyLimit int) (prContent, error) {
 	before := redactPRContent(prContent{Body: parts.before}).Body
 	after := redactPRContent(prContent{Body: parts.after}).Body
-	appendix = prAppendixMarkerPattern.ReplaceAllStringFunc(appendix, func(marker string) string {
-		// Break the namespace without rewriting ordinary mentions of its name.
-		i := strings.LastIndex(marker, "-")
-		return marker[:i] + "\\" + marker[i:]
-	})
+	appendix = escapePRAppendixMarkers(appendix)
 	appendix = redactPRContent(prContent{Body: appendix}).Body
 	if !parts.managed && before != "" {
 		before += "\n\n"
@@ -163,8 +167,14 @@ func updateOwnedPR(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, initia
 		if current.Body == "" && !parts.managed {
 			parts.before = emptyNarrative
 		}
-		content, err := composeOwnedPRContent(parts, title, appendix, bodyLimit)
+		// The author text around the appendix is kept verbatim, so only
+		// references it does not already close are added.
+		authorText := parts.before + "\n" + parts.after
+		content, err := composeOwnedPRContent(parts, title, appendIssuesSection(appendix, issuesSection(sctx, authorText)), bodyLimit)
 		if err != nil {
+			return err
+		}
+		if err := verifyClosingIssuesInBody(content.Body, sctx); err != nil {
 			return err
 		}
 		latest, err := reader.GetPRContent(sctx.Ctx, pr)
@@ -195,16 +205,16 @@ func updateOwnedPR(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, initia
 // Restamping is also an owner-authorized appendix edit. Recompute its integrity
 // guard without touching author text, while refusing evidence edited by anyone
 // else. Legacy unmarked bodies retain the existing restamp contract.
-func rebindOwnedPRAttestation(body, head string, steps []*db.StepResult) (string, bool, error) {
+func rebindOwnedPRAttestation(body, head string, steps []*db.StepResult, policy pipelineAttestationPolicy) (string, bool, error) {
 	if !hasPRAppendixMarkers(body) {
-		updated, rebound := rebindPipelineAttestationWithSteps(body, head, steps)
+		updated, rebound := rebindPipelineAttestationWithSteps(body, head, steps, policy)
 		return updated, rebound, nil
 	}
 	parts, err := parsePROwnedBody(body)
 	if err != nil {
 		return "", false, err
 	}
-	appendix, rebound := rebindPipelineAttestationWithSteps(parts.appendix, head, steps)
+	appendix, rebound := rebindPipelineAttestationWithSteps(parts.appendix, head, steps, policy)
 	if !rebound {
 		return "", false, fmt.Errorf("cannot rebind the owned PR attestation")
 	}

@@ -2,12 +2,14 @@ package cli
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/daemon"
 	"github.com/kunchenguid/no-mistakes/internal/gatecontext"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
@@ -18,10 +20,13 @@ import (
 )
 
 var (
-	daemonRun         = daemon.Run
-	daemonStartFn     = daemon.Start
-	daemonStopFn      = daemon.Stop
-	daemonIsRunningFn = daemon.IsRunning
+	daemonRun                  = daemon.Run
+	daemonStartFn              = daemon.Start
+	daemonStopFn               = daemon.Stop
+	daemonUninstallFn          = daemon.Uninstall
+	daemonUninstallSupportedFn = daemon.UninstallSupported
+	daemonLaunchAgentPathFn    = daemon.InstalledLaunchAgentPath
+	daemonIsRunningFn          = daemon.IsRunning
 )
 
 func newDaemonCmd() *cobra.Command {
@@ -32,6 +37,7 @@ func newDaemonCmd() *cobra.Command {
 
 	cmd.AddCommand(newDaemonStartCmd())
 	cmd.AddCommand(newDaemonStopCmd())
+	cmd.AddCommand(newDaemonUninstallCmd())
 	cmd.AddCommand(newDaemonRestartCmd())
 	cmd.AddCommand(newDaemonStatusCmd())
 	cmd.AddCommand(newDaemonRunCmd())
@@ -53,7 +59,9 @@ func newDaemonAdmitPushCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			p, err := paths.New()
+			// Resolve the daemon root from the gate itself, not NM_HOME: this
+			// runs as a git hook helper, and git sets no NM_HOME for a hook.
+			p, err := paths.ForGate(gatePath)
 			if err != nil {
 				return err
 			}
@@ -121,7 +129,23 @@ func newDaemonNotifyPushCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			omitIntent, err := parseOmitIntentPushOptions(pushOptions)
+			if err != nil {
+				return err
+			}
+			piProfile, err := parsePiProfilePushOptions(pushOptions)
+			if err != nil {
+				return err
+			}
+			verificationPlanID, err := parseVerificationPlanPushOptions(pushOptions)
+			if err != nil {
+				return err
+			}
 			reconciledPreviousHead, err := parseReconciledPreviousHeadPushOptions(pushOptions)
+			if err != nil {
+				return err
+			}
+			closingIssues, err := parseClosingIssueRefsPushOptions(pushOptions)
 			if err != nil {
 				return err
 			}
@@ -130,7 +154,9 @@ func newDaemonNotifyPushCmd() *cobra.Command {
 				return err
 			}
 
-			p, err := paths.New()
+			// Same as admit-push: the owning root is a property of the gate,
+			// not of whatever the pushing shell exported.
+			p, err := paths.ForGate(gatePath)
 			if err != nil {
 				return err
 			}
@@ -152,7 +178,11 @@ func newDaemonNotifyPushCmd() *cobra.Command {
 				LaunchNonce:            launchNonce,
 				ValidationGeneration:   validationGeneration,
 				PRBaseBranch:           prBaseBranch,
+				OmitIntent:             omitIntent,
+				PiProfile:              piProfile,
+				VerificationPlanID:     verificationPlanID,
 				ReconciledPreviousHead: reconciledPreviousHead,
+				ClosingIssueRefs:       closingIssues,
 			}, &result)
 		},
 	}
@@ -324,6 +354,65 @@ func parsePRBaseBranchPushOptions(options []string) (string, error) {
 	return branch, nil
 }
 
+// omitIntentPushOption carries axi run --no-publish-intent through a git push.
+// Like every publication control it is tighten-only: the option can only ask
+// for omission, never for publication.
+const omitIntentPushOption = "no-mistakes.omit-intent"
+
+// formatOmitIntentPushOption encodes the caller-side omit-intent request as a
+// push option. An absent request formats to no option at all.
+func formatOmitIntentPushOption(omit bool) string {
+	if !omit {
+		return ""
+	}
+	return omitIntentPushOption
+}
+
+// parseOmitIntentPushOptions reports whether the push carried the omit-intent
+// request. Repetition is harmless; the value is boolean and tighten-only.
+func parseOmitIntentPushOptions(options []string) (bool, error) {
+	omit := false
+	for _, option := range options {
+		if option == omitIntentPushOption {
+			omit = true
+		}
+	}
+	return omit, nil
+}
+
+// requireDaemonHonorsOmitIntent probes the running daemon before any RPC
+// that may start an omitting run. Daemon requests decode JSON permissively,
+// so a reused older daemon would silently ignore the unknown omit_intent
+// field and publish the intent it was asked to withhold; it would likewise
+// never read the global `intent.publish_intent: false` default that only the
+// daemon folds into the run. Omission may apply when the flag is set or the
+// local global default is false; global is nil when the file is unreadable,
+// which counts as may-omit. Only a request that cannot omit skips the probe.
+// A rerun can never rule omission out from the caller side (it inherits the
+// selected prior run's omission, which only the daemon knows), so it calls
+// probeDaemonOmitIntent unconditionally instead.
+func requireDaemonHonorsOmitIntent(client *ipc.Client, omit bool, global *config.GlobalConfig) error {
+	if !omit && global != nil && global.Intent.PublishesIntentByDefault() {
+		return nil
+	}
+	return probeDaemonOmitIntent(client)
+}
+
+// probeDaemonOmitIntent asks the daemon for the omit-intent capability. The
+// probe is a distinct method that an older daemon refuses; any failure or a
+// non-OK answer refuses the request, never falls back to publishing.
+func probeDaemonOmitIntent(client *ipc.Client) error {
+	var result ipc.ProbeOmitIntentResult
+	err := client.Call(ipc.MethodProbeOmitIntent, &ipc.ProbeOmitIntentParams{}, &result)
+	if err == nil && !result.OK {
+		err = errors.New("daemon declined the omit-intent capability")
+	}
+	if err != nil {
+		return fmt.Errorf("the running daemon is too old to honor --no-publish-intent (%v); restart it with `no-mistakes daemon restart` so the current binary serves it", err)
+	}
+	return nil
+}
+
 // reconciledPreviousHeadPushOptionPrefix carries the pre-reconciliation private
 // mirror head through a git push. A reconciled branch is deleted and re-created
 // by that push, so the hook sees no previous head of its own.
@@ -370,6 +459,35 @@ func isHexCommitSHA(value string) bool {
 		}
 	}
 	return true
+}
+
+// closingIssuePushOptionPrefix carries one closing issue reference through a git push.
+// Repeating the option preserves the repeatable --closes CLI contract.
+const closingIssuePushOptionPrefix = "no-mistakes.closes="
+
+func formatClosingIssueRefsPushOptions(refs []string) []string {
+	options := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		options = append(options, closingIssuePushOptionPrefix+ref)
+	}
+	return options
+}
+
+// parseClosingIssueRefsPushOptions extracts all closing issue push options and
+// applies the same validation, deduplication, and ordering as the public CLI.
+func parseClosingIssueRefsPushOptions(options []string) ([]string, error) {
+	var values []string
+	for _, option := range options {
+		value, ok := strings.CutPrefix(option, closingIssuePushOptionPrefix)
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(value) == "" {
+			return nil, fmt.Errorf("invalid closing issue push option: value is required")
+		}
+		values = append(values, value)
+	}
+	return normalizeClosingIssueRefs(values)
 }
 
 func formatSkipPushOptions(steps []types.StepName) []string {
@@ -424,6 +542,9 @@ func newDaemonStartCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if err := ipc.CheckEndpointPath(p.Socket()); err != nil {
+					return err
+				}
 				if err := p.EnsureDirs(); err != nil {
 					return err
 				}
@@ -456,11 +577,51 @@ func newDaemonStopCmd() *cobra.Command {
 					return err
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "  %s daemon stopped\n", sGreen.Render("✓"))
+				if path := daemonLaunchAgentPathFn(p); path != "" {
+					fmt.Fprintf(cmd.OutOrStdout(), "  Service starts again at the next login; LaunchAgent remains at %s. Remove it with `no-mistakes daemon uninstall`.\n", path)
+				}
 				return nil
 			})
 		},
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "stop the daemon even when pipeline runs are active")
+	return cmd
+}
+
+func newDaemonUninstallCmd() *cobra.Command {
+	var force bool
+	cmd := &cobra.Command{
+		Use:   "uninstall",
+		Short: "Stop and remove this instance's managed daemon service",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			logLifecycleInvocation("daemon.uninstall", force)
+			return trackCommand("daemon.uninstall", func() error {
+				if !daemonUninstallSupportedFn() {
+					fmt.Fprintln(cmd.OutOrStdout(), "  No service removal is available on this platform; daemon uninstall changed nothing.")
+					return nil
+				}
+				p, err := paths.New()
+				if err != nil {
+					return err
+				}
+				if err := guardDestructiveDaemonLifecycle(p, cmd.ErrOrStderr(), "daemon uninstall", force); err != nil {
+					return err
+				}
+				definition, err := daemonUninstallFn(p)
+				if err != nil {
+					return err
+				}
+				if definition == "" {
+					fmt.Fprintf(cmd.OutOrStdout(), "  No managed daemon service is installed for NM_HOME %s.\n", p.Root())
+				} else {
+					fmt.Fprintf(cmd.OutOrStdout(), "  %s removed managed daemon service: %s\n", sGreen.Render("✓"), definition)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().BoolVar(&force, "force", false, "uninstall the daemon service even when pipeline runs are active")
 	return cmd
 }
 
@@ -474,6 +635,9 @@ func newDaemonRestartCmd() *cobra.Command {
 			return trackCommand("daemon.restart", func() error {
 				p, err := paths.New()
 				if err != nil {
+					return err
+				}
+				if err := ipc.CheckEndpointPath(p.Socket()); err != nil {
 					return err
 				}
 				if err := p.EnsureDirs(); err != nil {
@@ -521,6 +685,9 @@ func newDaemonStatusCmd() *cobra.Command {
 			return trackCommand("daemon.status", func() error {
 				p, err := paths.New()
 				if err != nil {
+					return err
+				}
+				if err := ipc.CheckEndpointPath(p.Socket()); err != nil {
 					return err
 				}
 				alive, err := daemonIsRunningFn(p)

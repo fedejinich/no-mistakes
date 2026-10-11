@@ -64,6 +64,23 @@ func TestCommitRenderFixMessageForBranch_NoIdentifierFailsClosed(t *testing.T) {
 	}
 }
 
+func TestCommitRenderFixMessageForBranch_ReplacesCapturedIdentifier(t *testing.T) {
+	t.Parallel()
+
+	commit := Commit{
+		FixMessage:        "{{.Branch}}: {{.Summary}}",
+		BranchPattern:     `^PROJ/([0-9]+)$`,
+		BranchReplacement: "PROJ-${1}",
+	}
+	got, err := commit.RenderFixMessageForBranch(types.StepLint, "preserve invariants", "refs/heads/PROJ/123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "PROJ-123: preserve invariants"; got != want {
+		t.Fatalf("RenderFixMessageForBranch() = %q, want %q", got, want)
+	}
+}
+
 func TestCommitRenderFixMessage_DefaultRemainsUnchangedWithBranchPattern(t *testing.T) {
 	t.Parallel()
 
@@ -238,23 +255,45 @@ func TestLoadGlobal_CommitFixMessage(t *testing.T) {
 	}
 }
 
+func TestLoadGlobal_CommitBranchReplacement(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := LoadGlobalFromBytes([]byte("commit:\n  branch_pattern: '^PROJ/([0-9]+)$'\n  branch_replacement: 'PROJ-${1}'\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Commit.BranchPattern == nil || *cfg.Commit.BranchPattern != `^PROJ/([0-9]+)$` {
+		t.Fatalf("commit.branch_pattern = %v, want configured pattern", cfg.Commit.BranchPattern)
+	}
+	if cfg.Commit.BranchReplacement == nil || *cfg.Commit.BranchReplacement != "PROJ-${1}" {
+		t.Fatalf("commit.branch_replacement = %v, want configured replacement", cfg.Commit.BranchReplacement)
+	}
+}
+
 func TestLoadGlobal_RejectsInvalidCommitFixMessage(t *testing.T) {
 	tests := map[string]string{
-		"unknown variable":      "commit:\n  fix_message: '{{.Unknown}}'\n",
-		"template function":     "commit:\n  fix_message: '{{printf \"%s\" .Summary}}'\n",
-		"conditional":           "commit:\n  fix_message: '{{if .Summary}}{{.Summary}}{{end}}'\n",
-		"named template":        "commit:\n  fix_message: '{{define \"loop\"}}{{template \"loop\"}}{{end}}{{template \"loop\"}}'\n",
-		"malformed syntax":      "commit:\n  fix_message: '{{'\n",
-		"empty template":        "commit:\n  fix_message: ''\n",
-		"oversized template":    "commit:\n  fix_message: '" + strings.Repeat("x", maxFixMessageTemplateBytes+1) + "'\n",
-		"too many placeholders": "commit:\n  fix_message: '" + strings.Repeat("{{.Summary}}", maxFixMessagePlaceholders+1) + "'\n",
-		"multiline output":      "commit:\n  fix_message: |-\n    first line\n    second line\n",
-		"bell control":          "commit:\n  fix_message: \"chore:\\u0007 {{.Summary}}\"\n",
-		"escape control":        "commit:\n  fix_message: \"chore:\\u001b {{.Summary}}\"\n",
-		"line separator":        "commit:\n  fix_message: \"chore:\\u2028{{.Summary}}\"\n",
-		"paragraph separator":   "commit:\n  fix_message: \"chore:\\u2029{{.Summary}}\"\n",
-		"bidi override":         "commit:\n  fix_message: \"chore:\\u202e{{.Summary}}\"\n",
-		"zero-width space":      "commit:\n  fix_message: \"chore:\\u200b{{.Summary}}\"\n",
+		"unknown variable":                   "commit:\n  fix_message: '{{.Unknown}}'\n",
+		"template function":                  "commit:\n  fix_message: '{{printf \"%s\" .Summary}}'\n",
+		"conditional":                        "commit:\n  fix_message: '{{if .Summary}}{{.Summary}}{{end}}'\n",
+		"named template":                     "commit:\n  fix_message: '{{define \"loop\"}}{{template \"loop\"}}{{end}}{{template \"loop\"}}'\n",
+		"malformed syntax":                   "commit:\n  fix_message: '{{'\n",
+		"empty template":                     "commit:\n  fix_message: ''\n",
+		"oversized template":                 "commit:\n  fix_message: '" + strings.Repeat("x", maxFixMessageTemplateBytes+1) + "'\n",
+		"too many placeholders":              "commit:\n  fix_message: '" + strings.Repeat("{{.Summary}}", maxFixMessagePlaceholders+1) + "'\n",
+		"multiline output":                   "commit:\n  fix_message: |-\n    first line\n    second line\n",
+		"bell control":                       "commit:\n  fix_message: \"chore:\\u0007 {{.Summary}}\"\n",
+		"escape control":                     "commit:\n  fix_message: \"chore:\\u001b {{.Summary}}\"\n",
+		"line separator":                     "commit:\n  fix_message: \"chore:\\u2028{{.Summary}}\"\n",
+		"paragraph separator":                "commit:\n  fix_message: \"chore:\\u2029{{.Summary}}\"\n",
+		"bidi override":                      "commit:\n  fix_message: \"chore:\\u202e{{.Summary}}\"\n",
+		"zero-width space":                   "commit:\n  fix_message: \"chore:\\u200b{{.Summary}}\"\n",
+		"multiple branch captures":           "commit:\n  branch_pattern: '^([A-Z]+)/([0-9]+)$'\n",
+		"unbraced capture reference":         "commit:\n  branch_pattern: '^PROJ/([0-9]+)$'\n  branch_replacement: 'PROJ-$1draft'\n",
+		"malformed capture reference":        "commit:\n  branch_pattern: '^PROJ/([0-9]+)$'\n  branch_replacement: 'PROJ-${1'\n",
+		"wrong capture reference":            "commit:\n  branch_pattern: '^PROJ/([0-9]+)$'\n  branch_replacement: 'PROJ-${2}'\n",
+		"multiple capture references":        "commit:\n  branch_pattern: '^PROJ/([0-9]+)$'\n  branch_replacement: '${1}-${1}'\n",
+		"literal dollar":                     "commit:\n  branch_pattern: '^PROJ/([0-9]+)$'\n  branch_replacement: '$$${1}'\n",
+		"replacement without branch pattern": "commit:\n  branch_replacement: 'PROJ-${1}'\n",
 	}
 	for name, data := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -265,7 +304,7 @@ func TestLoadGlobal_RejectsInvalidCommitFixMessage(t *testing.T) {
 			}
 
 			if _, err := LoadGlobal(path); err == nil {
-				t.Fatal("LoadGlobal() accepted an invalid commit.fix_message")
+				t.Fatal("LoadGlobal() accepted an invalid commit configuration")
 			}
 		})
 	}
@@ -307,7 +346,7 @@ func TestLoadRepo_RejectsInvalidCommitFixMessage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			if _, err := LoadRepoFromBytes([]byte(data)); err == nil {
-				t.Fatal("LoadRepoFromBytes() accepted an invalid commit.fix_message")
+				t.Fatal("LoadRepoFromBytes() accepted an invalid commit configuration")
 			}
 		})
 	}
@@ -332,9 +371,272 @@ func TestMerge_CommitFixMessagePrecedence(t *testing.T) {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := Merge(&GlobalConfig{Commit: tt.global}, &RepoConfig{Commit: tt.repo})
+			cfg := Merge(&GlobalConfig{Commit: GlobalCommitRaw{CommitRaw: tt.global}}, &RepoConfig{Commit: tt.repo})
 			if cfg.Commit.FixMessage != tt.want {
 				t.Fatalf("commit.fix_message = %q, want %q", cfg.Commit.FixMessage, tt.want)
+			}
+		})
+	}
+}
+
+func TestMerge_CommitBranchReplacementIsGlobalOnly(t *testing.T) {
+	t.Parallel()
+
+	globalPattern := `^PROJ/([0-9]+)$`
+	globalReplacement := "PROJ-${1}"
+	repoPattern := `([A-Z]+-[0-9]+)`
+
+	t.Run("global replacement applies", func(t *testing.T) {
+		cfg := Merge(
+			&GlobalConfig{Commit: GlobalCommitRaw{CommitRaw: CommitRaw{BranchPattern: &globalPattern}, BranchReplacement: &globalReplacement}},
+			&RepoConfig{},
+		)
+		got, err := cfg.Commit.BranchValue("PROJ/123")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "PROJ-123"; got != want {
+			t.Fatalf("BranchValue() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("repo pattern disables global replacement", func(t *testing.T) {
+		cfg := Merge(
+			&GlobalConfig{Commit: GlobalCommitRaw{CommitRaw: CommitRaw{BranchPattern: &globalPattern}, BranchReplacement: &globalReplacement}},
+			&RepoConfig{Commit: CommitRaw{BranchPattern: &repoPattern}},
+		)
+		got, err := cfg.Commit.BranchValue("feature/PROJ-123")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "PROJ-123"; got != want {
+			t.Fatalf("BranchValue() = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestLoadRepo_CommitBranchReplacementIsInert(t *testing.T) {
+	t.Parallel()
+
+	repo, err := LoadRepoFromBytes([]byte("commit:\n  branch_replacement: 'WRONG-${1}'\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalPattern := `^PROJ/([0-9]+)$`
+	globalReplacement := "PROJ-${1}"
+	cfg := Merge(
+		&GlobalConfig{Commit: GlobalCommitRaw{CommitRaw: CommitRaw{BranchPattern: &globalPattern}, BranchReplacement: &globalReplacement}},
+		repo,
+	)
+	got, err := cfg.Commit.BranchValue("PROJ/123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "PROJ-123"; got != want {
+		t.Fatalf("BranchValue() = %q, want %q", got, want)
+	}
+}
+
+func TestCommitRenderTrailers_UsesInvocationIdentity(t *testing.T) {
+	t.Parallel()
+
+	commit := Commit{Trailers: []string{
+		"Co-Authored-By: no-mistakes {{.Agent}} <noreply@example.com>",
+		"Assisted-by: no-mistakes:{{.Agent}}:{{.Model}}",
+	}}
+	got, err := commit.RenderTrailers(TrailerData{Agent: "codex", Model: "gpt-5.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"Co-Authored-By: no-mistakes codex <noreply@example.com>",
+		"Assisted-by: no-mistakes:codex:gpt-5.5",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("RenderTrailers() = %q, want %q", got, want)
+	}
+}
+
+func TestCommitRenderTrailers_ReducesAgentReportedValuesToOneToken(t *testing.T) {
+	t.Parallel()
+
+	commit := Commit{Trailers: []string{"Assisted-by: {{.Agent}}:{{.Model}}"}}
+	tests := []struct {
+		name         string
+		agent, model string
+		want         string
+	}{
+		{name: "unreported model", agent: "claude", want: "Assisted-by: claude:unknown"},
+		{name: "unreported agent", model: "m1", want: "Assisted-by: unknown:m1"},
+		{name: "injected trailer line", agent: "claude", model: "claude-opus-5-5\nSigned-off-by: someone", want: "Assisted-by: claude:claude-opus-5-5"},
+		{name: "markup only", agent: "claude", model: "<script>", want: "Assisted-by: claude:script"},
+		{name: "nothing usable", agent: "claude", model: "<>", want: "Assisted-by: claude:unknown"},
+		{name: "overlong", agent: "claude", model: strings.Repeat("m", 100), want: "Assisted-by: claude:" + strings.Repeat("m", maxTrailerValueBytes)},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := commit.RenderTrailers(TrailerData{Agent: tt.agent, Model: tt.model})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0] != tt.want {
+				t.Fatalf("RenderTrailers() = %q, want [%q]", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadGlobal_CommitTrailers(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := LoadGlobalFromBytes([]byte("commit:\n  trailers:\n    - 'Assisted-by: {{.Agent}}:{{.Model}}'\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Commit.Trailers == nil || len(*cfg.Commit.Trailers) != 1 || (*cfg.Commit.Trailers)[0] != "Assisted-by: {{.Agent}}:{{.Model}}" {
+		t.Fatalf("commit.trailers = %v, want the configured trailer", cfg.Commit.Trailers)
+	}
+}
+
+func TestLoadGlobal_RejectsInvalidCommitTrailers(t *testing.T) {
+	tests := map[string]string{
+		"summary placeholder": "commit:\n  trailers: ['Note: {{.Summary}}']\n",
+		"step placeholder":    "commit:\n  trailers: ['Note: {{.Step}}']\n",
+		"unknown placeholder": "commit:\n  trailers: ['Note: {{.Unknown}}']\n",
+		"template function":   "commit:\n  trailers: ['Note: {{printf \"%s\" .Agent}}']\n",
+		"conditional":         "commit:\n  trailers: ['Note: {{if .Agent}}x{{end}}']\n",
+		"not a trailer":       "commit:\n  trailers: ['assisted by {{.Agent}}']\n",
+		"empty value":         "commit:\n  trailers: ['Assisted-by:']\n",
+		"agent in key":        "commit:\n  trailers: ['{{.Agent}}-assisted: yes']\n",
+		"model in key":        "commit:\n  trailers: ['Model-{{.Model}}: x']\n",
+		"agent as key":        "commit:\n  trailers: ['{{.Agent}}: x']\n",
+		"worst-case overflow": "commit:\n  trailers: ['" + trailerOfSourceBytes(maxTrailerBytes-maxTrailerValueBytes+len("{{.Model}}")+1) + "']\n",
+		"empty entry":         "commit:\n  trailers: ['']\n",
+		"multiline":           "commit:\n  trailers:\n    - |-\n      Assisted-by: a\n      Signed-off-by: b\n",
+		"escape control":      "commit:\n  trailers: [\"Assisted-by: \\u001b{{.Agent}}\"]\n",
+		"bidi override":       "commit:\n  trailers: [\"Assisted-by: \\u202e{{.Agent}}\"]\n",
+		"oversized":           "commit:\n  trailers: ['Assisted-by: " + strings.Repeat("x", maxTrailerBytes) + "']\n",
+		"too many":            "commit:\n  trailers: [" + strings.TrimSuffix(strings.Repeat("'Assisted-by: x', ", maxTrailers+1), ", ") + "]\n",
+	}
+	for name, data := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadGlobalFromBytes([]byte(data)); err == nil {
+				t.Fatal("LoadGlobalFromBytes() accepted invalid commit.trailers")
+			}
+			if _, err := LoadRepoFromBytes([]byte(data)); err == nil {
+				t.Fatal("LoadRepoFromBytes() accepted invalid commit.trailers")
+			}
+		})
+	}
+}
+
+func trailerOfSourceBytes(n int) string {
+	const head = "Assisted-by: {{.Model}} "
+	return head + strings.Repeat("x", n-len(head))
+}
+
+func TestLoadGlobal_AcceptsCommitTrailerThatFitsItsLongestValue(t *testing.T) {
+	t.Parallel()
+
+	source := trailerOfSourceBytes(maxTrailerBytes - maxTrailerValueBytes + len("{{.Model}}"))
+	data := []byte("commit:\n  trailers: ['" + source + "']\n")
+	if _, err := LoadGlobalFromBytes(data); err != nil {
+		t.Fatalf("LoadGlobalFromBytes() rejected a trailer that fits the byte cap: %v", err)
+	}
+	longest := strings.Repeat("m", maxTrailerValueBytes)
+	got, err := Commit{Trailers: []string{source}}.RenderTrailers(TrailerData{Agent: "claude", Model: longest})
+	if err != nil {
+		t.Fatalf("RenderTrailers() failed for an entry that loaded: %v", err)
+	}
+	if len(got) != 1 || len(got[0]) != maxTrailerBytes {
+		t.Fatalf("RenderTrailers() = %d bytes, want exactly %d", len(got[0]), maxTrailerBytes)
+	}
+}
+
+func TestCommitRenderTrailers_RejectsPlaceholderInKey(t *testing.T) {
+	t.Parallel()
+
+	for _, source := range []string{"{{.Agent}}-assisted: yes", "Model-{{.Model}}: x", "{{.Agent}}: x"} {
+		if _, err := (Commit{Trailers: []string{source}}).RenderTrailers(TrailerData{Agent: "codex", Model: "gpt"}); err == nil {
+			t.Fatalf("RenderTrailers() accepted %q, whose key is not literal", source)
+		}
+	}
+}
+
+func TestMerge_CommitTrailersPrecedence(t *testing.T) {
+	t.Parallel()
+
+	globalTrailers := []string{"Assisted-by: global:{{.Agent}}"}
+	repoTrailers := []string{"Assisted-by: repo:{{.Agent}}"}
+	var none []string
+	tests := []struct {
+		name   string
+		global CommitRaw
+		repo   CommitRaw
+		want   []string
+	}{
+		{name: "default", want: nil},
+		{name: "global", global: CommitRaw{Trailers: &globalTrailers}, want: globalTrailers},
+		{name: "repo replaces global", global: CommitRaw{Trailers: &globalTrailers}, repo: CommitRaw{Trailers: &repoTrailers}, want: repoTrailers},
+		{name: "repo empty list clears global", global: CommitRaw{Trailers: &globalTrailers}, repo: CommitRaw{Trailers: &none}, want: nil},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Merge(&GlobalConfig{Commit: GlobalCommitRaw{CommitRaw: tt.global}}, &RepoConfig{Commit: tt.repo})
+			if strings.Join(cfg.Commit.Trailers, "\n") != strings.Join(tt.want, "\n") || len(cfg.Commit.Trailers) != len(tt.want) {
+				t.Fatalf("commit.trailers = %q, want %q", cfg.Commit.Trailers, tt.want)
+			}
+		})
+	}
+}
+
+func TestMergeForRemote_CommitTrailersRepositoryOverridePrecedence(t *testing.T) {
+	t.Parallel()
+
+	const remote = "https://github.com/acme/widget"
+	tests := []struct {
+		name     string
+		override string
+		repo     string
+		remote   string
+		want     []string
+	}{
+		{name: "override replaces global", override: "['Assisted-by: machine:{{.Agent}}']", remote: remote, want: []string{"Assisted-by: machine:codex"}},
+		{name: "override empty list clears global", override: "[]", remote: remote, want: nil},
+		{name: "override without trailers keeps global", remote: remote, want: []string{"Assisted-by: global:codex"}},
+		{name: "unmatched remote keeps global", override: "['Assisted-by: machine:{{.Agent}}']", remote: "https://github.com/acme/other", want: []string{"Assisted-by: global:codex"}},
+		{name: "repo replaces override", override: "['Assisted-by: machine:{{.Agent}}']", repo: "['Assisted-by: repo:{{.Agent}}']", remote: remote, want: []string{"Assisted-by: repo:codex"}},
+		{name: "repo empty list clears override", override: "['Assisted-by: machine:{{.Agent}}']", repo: "[]", remote: remote, want: nil},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			overrideCommit := "      fix_message: 'machine {{.Summary}}'\n"
+			if tt.override != "" {
+				overrideCommit += "      trailers: " + tt.override + "\n"
+			}
+			global, err := LoadGlobalFromBytes([]byte("commit:\n  trailers: ['Assisted-by: global:{{.Agent}}']\n" +
+				"repository_overrides:\n  https://github.com/acme/widget.git:\n    commit:\n" + overrideCommit))
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo := &RepoConfig{}
+			if tt.repo != "" {
+				if repo, err = LoadRepoFromBytes([]byte("commit:\n  trailers: " + tt.repo + "\n")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := MergeForRemote(global, repo, tt.remote).Commit.RenderTrailers(TrailerData{Agent: "codex", Model: "gpt"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(got, "\n") != strings.Join(tt.want, "\n") || len(got) != len(tt.want) {
+				t.Fatalf("rendered commit.trailers = %q, want %q", got, tt.want)
 			}
 		})
 	}

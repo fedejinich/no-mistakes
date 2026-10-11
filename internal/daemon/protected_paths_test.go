@@ -206,7 +206,7 @@ func TestProtectedPathRefusalSurvivesFailedTrustedRecovery(t *testing.T) {
 			if _, err := database.InsertStepRound(sr.ID, 1, "initial", &outcome.Findings, nil, 1); err != nil {
 				t.Fatal(err)
 			}
-			if err := database.ParkStepForApproval(run.ID, sr.ID, types.StepStatusAwaitingApproval, 1, &outcome.Findings); err != nil {
+			if err := database.ParkStepForApproval(run.ID, sr.ID, types.StepStatusAwaitingApproval, outcome.ExitCode, 1, &outcome.Findings); err != nil {
 				t.Fatal(err)
 			}
 			gitCmd(t, workDir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "unavailable.git"))
@@ -236,6 +236,36 @@ func TestProtectedPathRefusalSurvivesFailedTrustedRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// parkedGateFindingIDs returns every finding ID the run's parked gate shows, so
+// a fix response can account for all of them: an omitted finding is refused and
+// leaves the gate parked.
+func parkedGateFindingIDs(t *testing.T, database *db.DB, runID string) []string {
+	t.Helper()
+	steps, err := database.GetStepsByRun(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, sr := range steps {
+		if sr.Status != types.StepStatusAwaitingApproval && sr.Status != types.StepStatusFixReview {
+			continue
+		}
+		if sr.FindingsJSON == nil {
+			continue
+		}
+		parsed, err := types.ParseFindingsJSON(*sr.FindingsJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range parsed.Items {
+			if item.ID != "" {
+				ids = append(ids, item.ID)
+			}
+		}
+	}
+	return ids
 }
 
 func assertProtectedWorktreePreserved(t *testing.T, workDir, head string) {
@@ -364,6 +394,7 @@ func TestProtectedPathPushApprovalCannotSkipPublicationOrDiscardEdits(t *testing
 	gitCmd(t, workDir, "restore", "--source=HEAD", "--staged", "--worktree", "--", "test.txt")
 	if err := client.Call(ipc.MethodRespond, &ipc.RespondParams{
 		RunID: result.RunID, Step: types.StepPush, Action: types.ActionFix,
+		FindingIDs: parkedGateFindingIDs(t, database, result.RunID),
 	}, nil); err != nil {
 		t.Fatal(err)
 	}

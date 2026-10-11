@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -53,6 +55,11 @@ type RunOpts struct {
 	// review-fix, test-evidence, ...). The review-role router uses review and
 	// review-fix to select a harness; concrete adapters ignore it.
 	Purpose string
+	// Round is the 1-based review-loop round this invocation belongs to, or 0
+	// when the caller does not number rounds. The review-role router uses it to
+	// apply an operator-configured later-round role override; concrete adapters
+	// ignore it. An unknown round always keeps the primary role selection.
+	Round int
 	// SessionFallbackReason is the low-cardinality reason a failed resume forced
 	// this fresh-session retry (see db.FallbackReason*). Set only when
 	// SessionFallback is true. Instrumentation only; adapters ignore it.
@@ -194,8 +201,8 @@ func NeutralizesGateInstructions(a Agent) bool {
 // the target checkout does not neutralize that checkout's project
 // agent-instruction files. Callers must invoke it before launching any gate
 // agent so an unverified harness is refused with a clear error rather than run
-// unneutralized in the target checkout. Only codex, claude, and pi have a verified
-// neutralization knob today.
+// unneutralized in the target checkout. Only codex, claude, pi, and acp:omp have
+// a verified neutralization knob today.
 func EnsureGateNeutralized(a Agent) error {
 	if a == nil {
 		return fmt.Errorf("no gate agent configured")
@@ -205,9 +212,9 @@ func EnsureGateNeutralized(a Agent) error {
 	}
 	return fmt.Errorf("gate agent %q does not neutralize the target repository's project "+
 		"agent-instruction files (AGENTS.md/CLAUDE.md); refusing to launch it in the target "+
-		"checkout. Only codex, claude, and pi have a verified neutralization knob (and only when it "+
-		"is not overridden by agent_args_override); set 'agent' to codex, claude, or pi in "+
-		"~/.no-mistakes/config.yaml", a.Name())
+		"checkout. Only codex, claude, pi, and acp:omp have a verified neutralization knob (and only "+
+		"when it is not overridden by agent_args_override or an acp_registry_overrides entry); set "+
+		"'agent' to codex, claude, pi, or acp:omp in ~/.no-mistakes/config.yaml", a.Name())
 }
 
 // LifecycleEvent describes process-level activity for an agent invocation.
@@ -292,10 +299,11 @@ type Options struct {
 	ACPRegistryOverrides map[string]string
 	Environment          runenv.Overlay
 	// DisableProjectSettings, when true, asks a supported adapter (codex,
-	// claude, pi) to launch with the target repo's project-level agent
-	// settings/instructions suppressed. It is the resolved, trusted-only opt-out
-	// from config.Config; adapters without a verified suppression knob ignore it
-	// and are refused separately by EnsureGateNeutralized when the opt-out is on.
+	// claude, pi, and the acp:omp target) to launch with the target repo's
+	// project-level agent settings/instructions suppressed. It is the resolved,
+	// trusted-only opt-out from config.Config; adapters without a verified
+	// suppression knob ignore it and are refused separately by
+	// EnsureGateNeutralized when the opt-out is on.
 	DisableProjectSettings bool
 	// Profile is the harness-neutral model/effort selection (see
 	// internal/agentcfg). NewWithOptions maps it down to whatever mechanism the
@@ -1054,7 +1062,7 @@ func validateStructuredOutput(output, schema json.RawMessage) error {
 		return err
 	}
 
-	if err := validateJSONValue(value, parsedSchema, ""); err != nil {
+	if err := validateJSONValue(value, parsedSchema, "", ""); err != nil {
 		return fmt.Errorf("JSON output %w", err)
 	}
 	return nil
@@ -1093,69 +1101,87 @@ func decodeJSONValue(raw []byte) (any, error) {
 	return value, nil
 }
 
-func validateJSONValue(value, schema any, path string) error {
+// SchemaViolation is a structured output's rejection by the requested schema.
+// Field names the schema field that failed as a dotted path without array
+// indices (so the same field fails under one name whichever array element
+// carried it); it is empty when the failure is the whole output's own type.
+type SchemaViolation struct {
+	Field   string
+	Message string
+}
+
+func (e *SchemaViolation) Error() string { return e.Message }
+
+func schemaViolation(field, format string, args ...any) error {
+	return &SchemaViolation{Field: field, Message: fmt.Sprintf(format, args...)}
+}
+
+func validateJSONValue(value, schema any, path, field string) error {
 	schemaMap, ok := schema.(map[string]any)
 	if !ok {
 		return nil
 	}
 
 	if enum, ok := schemaMap["enum"].([]any); ok && !matchesEnum(value, enum) {
-		return fmt.Errorf("%smust match one of the allowed values", formatJSONPath(path))
+		return schemaViolation(field, "%smust match one of the allowed values", formatJSONPath(path))
 	}
 
 	if types, ok := schemaTypes(schemaMap); ok && !matchesAnyType(value, types) {
-		return fmt.Errorf("%smust be %s", formatJSONPath(path), strings.Join(types, " or "))
+		return schemaViolation(field, "%smust be %s", formatJSONPath(path), strings.Join(types, " or "))
 	}
 
 	if object, ok := value.(map[string]any); ok {
-		if err := validateJSONObject(object, schemaMap, path); err != nil {
+		if err := validateJSONObject(object, schemaMap, path, field); err != nil {
 			return err
 		}
 	}
 	if array, ok := value.([]any); ok {
-		if err := validateJSONArray(array, schemaMap, path); err != nil {
+		if err := validateJSONArray(array, schemaMap, path, field); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateJSONObject(object map[string]any, schema map[string]any, path string) error {
+func validateJSONObject(object map[string]any, schema map[string]any, path, field string) error {
 	required := stringSlice(schema["required"])
 	for _, key := range required {
 		if _, ok := object[key]; !ok {
-			return fmt.Errorf("%smissing required field %q", formatJSONPath(path), key)
+			return schemaViolation(joinJSONPath(field, key), "%smissing required field %q", formatJSONPath(path), key)
 		}
 	}
 
+	// Keys are checked in sorted order so the same output always reports the
+	// same violation; map order would let an unchanged retry name a different
+	// field and read as a distinct failure.
 	properties, _ := schema["properties"].(map[string]any)
 	if additional, ok := schema["additionalProperties"].(bool); ok && !additional {
-		for key := range object {
+		for _, key := range slices.Sorted(maps.Keys(object)) {
 			if _, ok := properties[key]; !ok {
-				return fmt.Errorf("%scontains unknown field %q", formatJSONPath(path), key)
+				return schemaViolation(joinJSONPath(field, key), "%scontains unknown field %q", formatJSONPath(path), key)
 			}
 		}
 	}
 
-	for key, propSchema := range properties {
+	for _, key := range slices.Sorted(maps.Keys(properties)) {
 		child, ok := object[key]
 		if !ok {
 			continue
 		}
-		if err := validateJSONValue(child, propSchema, joinJSONPath(path, key)); err != nil {
+		if err := validateJSONValue(child, properties[key], joinJSONPath(path, key), joinJSONPath(field, key)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateJSONArray(array []any, schema map[string]any, path string) error {
+func validateJSONArray(array []any, schema map[string]any, path, field string) error {
 	itemsSchema, ok := schema["items"]
 	if !ok {
 		return nil
 	}
 	for i, item := range array {
-		if err := validateJSONValue(item, itemsSchema, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+		if err := validateJSONValue(item, itemsSchema, fmt.Sprintf("%s[%d]", path, i), field); err != nil {
 			return err
 		}
 	}
@@ -1302,7 +1328,7 @@ func NewWithOptions(name types.AgentName, bin string, extraArgs []string, opts O
 	}
 	if target, ok := types.ACPTargetFor(name); ok {
 		rawCommand := types.ACPRawCommand(target, opts.ACPRegistryOverrides)
-		return &acpxAgent{bin: bin, target: target, rawCommand: rawCommand, model: opts.Profile.Model, subprocessContext: newSubprocessContext(opts.Environment)}, nil
+		return &acpxAgent{bin: bin, target: target, rawCommand: rawCommand, model: opts.Profile.Model, disableProjectSettings: opts.DisableProjectSettings, subprocessContext: newSubprocessContext(opts.Environment)}, nil
 	}
 	// Mapped flags follow the operator's raw agent_args_override flags, so they
 	// still precede no-mistakes' managed flags in every adapter's argv. A knob
@@ -1337,7 +1363,7 @@ func NewWithOptions(name types.AgentName, bin string, extraArgs []string, opts O
 	case types.AgentAntigravity:
 		return &antigravityAgent{bin: bin, extraArgs: extraArgs, subprocessContext: newSubprocessContext(opts.Environment)}, nil
 	default:
-		return nil, fmt.Errorf("unknown agent %q; valid options: auto, claude, codex, grok, rovodev, opencode, pi, copilot, cursor, antigravity, acp:<target> (set 'agent' in ~/.no-mistakes/config.yaml)", name)
+		return nil, fmt.Errorf("unknown agent %q; valid options: auto, claude, codex, grok, rovodev, opencode, pi, copilot, cursor, devin, antigravity, acp:<target> (set 'agent' in ~/.no-mistakes/config.yaml)", name)
 	}
 }
 

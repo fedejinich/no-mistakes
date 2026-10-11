@@ -17,8 +17,6 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// ciFailingCheckFixRules is the CI-repair prompt contract for a failing check.
-// The narrow-fix sentence matches the review fixer so both apply one discipline.
 var errCIAttestationUnsettled = errors.New("CI repair attestation is unsettled")
 
 // errAttestationWriteFailed marks a failure specifically inside
@@ -31,15 +29,27 @@ var errCIAttestationUnsettled = errors.New("CI repair attestation is unsettled")
 // propagates whatever publishRunHead returns.
 var errAttestationWriteFailed = errors.New("pipeline attestation write failed")
 
+// ciFixerClassRules is shared by every CI-repair prompt path so failing-check,
+// combined, and merge-conflict-only repairs follow the Review fixer's same
+// invariant-complete discipline.
+const ciFixerClassRules = `- Before changing code, state for each finding the invariant it violates (what must always hold, in one sentence) and enumerate every place in the changed area where that same invariant must hold: every axis, direction, and representation; every sibling call path, command, action, and state transition; every consumer of the same input, field, or record. Fix the invariant at all of those places in this round, with the same small correction, or at the one shared boundary that makes all of them hold. A fix that closes only the reported site and leaves a sibling site reachable is incomplete; the next review will report the sibling.
+- Do not grow the fix into machinery: closing sibling sites with the same small edit, or moving a check to one shared boundary, is the fix; adding handling, state, fallbacks, retries, or a subsystem to manage symptoms is not. Prefer addressing a deeper architectural reason and simplifying it, than introducing machinery to handle the symptoms.
+- After applying the fixes and before verification, re-trace for each finding the concrete failing sequence it describes through the code as it now is, and trace the ordinary successful path through every function you changed, including each of its callers. Remove any alias, branch, parameter, or helper your fix made unreachable. A fix that makes the reported sequence pass while breaking the ordinary path, a caller's assumption, or a sibling site is a regression the next review will report.`
+
 const ciFailingCheckFixRules = `- If a failing check is caused by this PR's code (a broken test, build, lint, or similar defect in the change), you MUST produce file changes that fix it and set code_change_needed to true. A real failing test or build must still be fixed.
 		- If a failing check is not caused by the code under review (a stale or superseded check run, an infrastructure or attestation check such as "PR must be raised via no-mistakes" that fails only because a later pipeline push moved the head, or any failure external to the code), you MAY conclude that no code change is warranted. Set code_change_needed to false and report that conclusion in summary instead of editing files. Do not invent work to satisfy a check the code did not cause.
 		- If a test fails only on a specific OS (e.g. Windows CRLF, path separators), fix the test to be cross-platform.
 		- If a test is flaky, make it deterministic.
 		- Make the smallest correct root-cause fix.
-		- Fix the reported instance narrowly. Prefer doing so by addressing a deeper architectural reason and simplifying it, than introducing machinery to handle the symptoms.
+` + ciFixerClassRules + `
 		- Do not add new subsystems, guards, instructions, or behaviors beyond what the specific failing check requires.
 		- Do not refactor beyond what is needed for that root-cause fix.
 		- Verify the fix by running the most relevant commands locally before finishing.`
+
+const ciMergeConflictFixRules = `- Resolve the merge conflicts by applying the minimal necessary changes.
+		- Do not make unrelated file edits.
+` + ciFixerClassRules + `
+		- Verify the rebase completes cleanly before finishing.`
 
 // repairFromFindings runs one CI fix round over the findings the executor
 // selected for it (sctx.PreviousFindings): the auto-fix subset of the last
@@ -91,8 +101,18 @@ func (s *CIStep) repairFromFindings(sctx *pipeline.StepContext, host scm.Host, p
 	if outcome := pipeline.ProtectedPathOutcome(err); outcome != nil {
 		return ciTerminalRepairOutcome(outcome, targets.Findings, sctx.DeferredFindings), nil
 	}
-	if outcome := ciFixAgentBudgetOutcome(sctx, issueDesc, err); outcome != nil {
+	if outcome := s.ciFixAgentBudgetOutcome(sctx, issueDesc, err); outcome != nil {
 		return ciTerminalRepairOutcome(outcome, targets.Findings, sctx.DeferredFindings), nil
+	}
+	if err != nil && pluginContractBroken(err) {
+		// A provider plugin that broke its contract during the repair (for
+		// example a malformed pr check-logs answer, or a broken status
+		// handshake while attesting the repaired head) would break it the
+		// same way on every retry; fail the step like any other plugin
+		// violation. This precedes the unsettled-attestation park, which
+		// would otherwise present the broken integration as a repair
+		// awaiting approval.
+		return nil, err
 	}
 	if err != nil && errors.Is(err, errCIAttestationUnsettled) {
 		sctx.Log(fmt.Sprintf("CI repair push is not settled: %v", err))
@@ -160,7 +180,10 @@ func (s *CIStep) autoFixCI(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR
 	if pr != nil && strings.TrimSpace(pr.BaseBranch) != "" {
 		baseBranch = strings.TrimSpace(pr.BaseBranch)
 	}
-	baseSHA := resolveBranchBaseSHA(ctx, sctx.WorkDir, sctx.Run.BaseSHA, baseBranch)
+	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
+	if err != nil {
+		return ciRepairResult{}, err
+	}
 	rebaseBaseSHA := resolveRunDefaultBranchTipSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
 	promptBaseSHA := baseSHA
 	if mergeConflict {
@@ -170,7 +193,10 @@ func (s *CIStep) autoFixCI(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR
 	const maxLogBytes = 32 * 1024
 	var logOutput string
 	if host.Capabilities().FailedCheckLogs {
-		logOutput = fetchCILogOutput(ctx, host, pr, sctx.Run.Branch, sctx.Run.HeadSHA, targets.Checks, maxLogBytes)
+		logOutput, err = fetchCILogOutput(ctx, host, pr, sctx.Run.Branch, sctx.Run.HeadSHA, targets.Checks, maxLogBytes)
+		if err != nil {
+			return ciRepairResult{}, err
+		}
 	}
 
 	// Build prompt based on what issues are present
@@ -182,9 +208,7 @@ func (s *CIStep) autoFixCI(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR
 		promptRules = ciFailingCheckFixRules
 	case mergeConflict:
 		promptIntro = "The PR has merge conflicts with the base branch. Rebase onto the base branch and resolve the merge conflicts."
-		promptRules = `- Resolve the merge conflicts by applying the minimal necessary changes.
-		- Do not make unrelated file edits.
-		- Verify the rebase completes cleanly before finishing.`
+		promptRules = ciMergeConflictFixRules
 	case len(failingNames) == 0:
 		promptIntro = "Address the following findings selected at the CI gate of this PR."
 		promptRules = ciFailingCheckFixRules
@@ -255,7 +279,7 @@ CI logs:
 	if conclusionErr != nil {
 		sctx.Log(fmt.Sprintf("warning: could not parse CI repair conclusion: %v", conclusionErr))
 	}
-	repair, err := s.commitRepair(sctx, conclusion.Summary)
+	repair, err := s.commitRepair(sctx, conclusion.Summary, result)
 	var refusal *pipeline.ProtectedPathError
 	if errors.As(err, &refusal) {
 		head, recordErr := stepGitHeadSHA(sctx)
@@ -278,9 +302,13 @@ CI logs:
 	return repair, nil
 }
 
-func fetchCILogOutput(ctx context.Context, host scm.Host, pr *scm.PR, branch, headSHA string, targets []scm.CheckTarget, maxBytes int) string {
+// fetchCILogOutput returns the selected checks' log evidence. A failed
+// retrieval is marked in the evidence and the repair proceeds without it; the
+// only error is a provider plugin's contract violation (pluginPollFailsStep),
+// which fails the step like every other plugin call.
+func fetchCILogOutput(ctx context.Context, host scm.Host, pr *scm.PR, branch, headSHA string, targets []scm.CheckTarget, maxBytes int) (string, error) {
 	if maxBytes <= 0 || len(targets) == 0 {
-		return ""
+		return "", nil
 	}
 	targeted, ok := host.(scm.TargetedFailedCheckLogsHost)
 	if !ok {
@@ -289,10 +317,13 @@ func fetchCILogOutput(ctx context.Context, host scm.Host, pr *scm.PR, branch, he
 			names = append(names, target.Name)
 		}
 		raw, err := host.FetchFailedCheckLogs(ctx, pr, branch, headSHA, names)
+		if err != nil && pluginPollFailsStep(err) {
+			return "", err
+		}
 		if err != nil {
 			slog.Warn("failed to fetch CI logs", "err", err)
 		}
-		return boundedCILogEvidence("Selected CI checks", raw, err, maxBytes)
+		return boundedCILogEvidence("Selected CI checks", raw, err, maxBytes), nil
 	}
 
 	logs, err := targeted.FetchFailedCheckTargetLogs(ctx, pr, branch, headSHA, targets)
@@ -326,7 +357,7 @@ func fetchCILogOutput(ctx context.Context, host scm.Host, pr *scm.PR, branch, he
 		parts = append(parts, part)
 		available -= len(part)
 	}
-	return strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n\n"), nil
 }
 
 func boundedCILogEvidence(label, raw string, retrievalErr error, maxBytes int) string {
@@ -488,12 +519,29 @@ func ciSelectedFindingsPrompt(findings Findings) string {
 	return section + prefix + string(raw) + suffix
 }
 
-func ciFixAgentBudgetOutcome(sctx *pipeline.StepContext, issueDesc string, err error) *pipeline.StepOutcome {
+func (s *CIStep) ciFixAgentBudgetOutcome(sctx *pipeline.StepContext, issueDesc string, err error) *pipeline.StepOutcome {
 	if err == nil || !errors.Is(err, pipeline.ErrAgentTimeout) {
 		return nil
 	}
 	sctx.Log(fmt.Sprintf("CI auto-fix agent exceeded its invocation budget: %v", err))
-	return ciFixAgentTimeoutOutcome(issueDesc, dirtyRunWorktree(sctx), err)
+	var leftover []string
+	head, headErr := stepGitHeadSHA(sctx)
+	switch {
+	case rebaseInProgress(sctx.Ctx, sctx.WorkDir) || mergeInProgress(sctx.Ctx, sctx.WorkDir):
+		leftover = append(leftover, fmt.Sprintf("The timed-out agent left an unfinished rebase or merge in the run worktree at %s; its partial HEAD is not recorded.", sctx.WorkDir))
+	case headErr == nil && head != "" && head != sctx.Run.HeadSHA:
+		if _, recErr := s.recordLocalRepair(sctx, head); recErr != nil {
+			sctx.Log(fmt.Sprintf("warning: could not record timed-out CI repair head %s: %v", head, recErr))
+			leftover = append(leftover, fmt.Sprintf("The timed-out agent left a committed head at %s in the run worktree.", shortObjectID(head)))
+		} else {
+			sctx.Log("timed-out CI repair head recorded locally; waiting for a decision instead of auto-revalidating")
+			leftover = append(leftover, fmt.Sprintf("The timed-out agent committed %s; it is recorded locally for custody and is not published.", shortObjectID(head)))
+		}
+	}
+	if dirty := dirtyRunWorktree(sctx); dirty != "" {
+		leftover = append(leftover, fmt.Sprintf("The timed-out agent left uncommitted changes in the run worktree at %s; they are not committed or pushed.", dirty))
+	}
+	return ciFixAgentTimeoutOutcome(issueDesc, strings.Join(leftover, " "), err)
 }
 
 // dirtyRunWorktree reports the run worktree path when the timed-out agent left
@@ -523,7 +571,7 @@ type ciRepairResult struct {
 
 // commitAndPush remains as the narrow test seam for the default summary.
 func (s *CIStep) commitAndPush(sctx *pipeline.StepContext) (ciRepairResult, error) {
-	return s.commitRepair(sctx, "")
+	return s.commitRepair(sctx, "", nil)
 }
 
 func (s *CIStep) retryProtectedPathRepair(sctx *pipeline.StepContext) (ciRepairResult, error) {
@@ -532,7 +580,9 @@ func (s *CIStep) retryProtectedPathRepair(sctx *pipeline.StepContext) (ciRepairR
 	}
 	defer func() { _ = sctx.DB.SetRunPushActive(sctx.Run.ID, false) }()
 	sctx.Log("retrying retained CI repair after protected-path refusal")
-	repair, err := s.commitRepair(sctx, "")
+	// The retained changes outlived the invocation that made them, so no
+	// producer is known here and the commit carries no trailers.
+	repair, err := s.commitRepair(sctx, "", nil)
 	if err != nil || repair.HeadAdvanced {
 		return repair, err
 	}
@@ -543,7 +593,7 @@ func (s *CIStep) retryProtectedPathRepair(sctx *pipeline.StepContext) (ciRepairR
 	return s.recordRepair(sctx, head)
 }
 
-func (s *CIStep) commitRepair(sctx *pipeline.StepContext, summary string) (ciRepairResult, error) {
+func (s *CIStep) commitRepair(sctx *pipeline.StepContext, summary string, producer *agent.Result) (ciRepairResult, error) {
 	status, err := stepGitRun(sctx, "status", "--porcelain")
 	if err != nil {
 		return ciRepairResult{}, fmt.Errorf("check CI changes: %w", err)
@@ -551,7 +601,7 @@ func (s *CIStep) commitRepair(sctx *pipeline.StepContext, summary string) (ciRep
 	if strings.TrimSpace(status) == "" {
 		sctx.Log("no changes to commit")
 		headSHA, err := stepGitHeadSHA(sctx)
-		if err == nil && headSHA != sctx.Run.HeadSHA {
+		if err == nil && ciHeadAwaitsRecording(sctx, headSHA) {
 			return s.recordRepair(sctx, headSHA)
 		}
 		return ciRepairResult{}, nil
@@ -563,6 +613,10 @@ func (s *CIStep) commitRepair(sctx *pipeline.StepContext, summary string) (ciRep
 	message, err := sctx.Config.Commit.RenderFixMessageForBranch(types.StepCI, summary, sctx.Run.Branch)
 	if err != nil {
 		return ciRepairResult{}, fmt.Errorf("render CI repair commit message: %w", err)
+	}
+	message, err = withCommitTrailers(sctx, message, producer)
+	if err != nil {
+		return ciRepairResult{}, fmt.Errorf("render CI repair commit trailers: %w", err)
 	}
 	if err := stagePipelineChanges(sctx); err != nil {
 		return ciRepairResult{}, fmt.Errorf("stage CI changes: %w", err)
@@ -579,7 +633,7 @@ func (s *CIStep) commitRepair(sctx *pipeline.StepContext, summary string) (ciRep
 		if err != nil {
 			return ciRepairResult{}, fmt.Errorf("resolve head after empty CI handoff: %w", err)
 		}
-		if headSHA != sctx.Run.HeadSHA {
+		if ciHeadAwaitsRecording(sctx, headSHA) {
 			return s.recordRepair(sctx, headSHA)
 		}
 		return ciRepairResult{}, nil
@@ -593,6 +647,19 @@ func (s *CIStep) commitRepair(sctx *pipeline.StepContext, summary string) (ciRep
 	}
 
 	return s.recordRepair(sctx, headSHA)
+}
+
+// ciHeadAwaitsRecording reports whether a fix round that committed nothing
+// itself still has a head for recordRepair: one the agent committed, or a
+// repair already recorded locally but never published, such as the commit of a
+// fix agent that ran out of budget. Without the second case a later round that
+// adds nothing would leave that repair stranded behind the old published head.
+func ciHeadAwaitsRecording(sctx *pipeline.StepContext, headSHA string) bool {
+	if headSHA != sctx.Run.HeadSHA {
+		return true
+	}
+	run, err := sctx.DB.GetRun(sctx.Run.ID)
+	return err == nil && run != nil && run.LastPushedSHA != nil && !strings.EqualFold(strings.TrimSpace(*run.LastPushedSHA), headSHA)
 }
 
 // ciRevalidatesRepairs reports whether this run must re-run the whole pipeline
@@ -717,7 +784,7 @@ func (s *CIStep) recordLocalRepair(sctx *pipeline.StepContext, headSHA string) (
 func (s *CIStep) publishRepair(sctx *pipeline.StepContext, headSHA string) (ciRepairResult, error) {
 	if err := publishRunHead(sctx, headSHA, headSHA, nil); err != nil {
 		if errors.Is(err, errAttestationWriteFailed) {
-			return ciRepairResult{}, fmt.Errorf("%w at %s: %v", errCIAttestationUnsettled, shortObjectID(headSHA), err)
+			return ciRepairResult{}, fmt.Errorf("%w at %s: %w", errCIAttestationUnsettled, shortObjectID(headSHA), err)
 		}
 		return ciRepairResult{}, err
 	}
@@ -750,8 +817,13 @@ func (s *CIStep) publishRepair(sctx *pipeline.StepContext, headSHA string) (ciRe
 // (matches the PR step's own skip semantics); or no PR exists yet for this
 // branch. It never mints an attestation for a PR that was not raised through
 // no-mistakes - restampPRAttestationWithSteps already enforces that. Any
-// other failure (PR discovery errors, or a discoverable PR whose write does
-// not settle) is wrapped in errAttestationWriteFailed and returned.
+// other failure (PR discovery errors, a provider plugin whose status
+// handshake broke its contract - the PR step fails on that too, see
+// pluginContractBroken - or a discoverable PR whose write does not
+// settle) is wrapped in errAttestationWriteFailed and returned, keeping the
+// provider error in the chain so a CI repair can tell a provider plugin
+// contract violation (which fails the step) from an unsettled write (which
+// parks).
 func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*db.StepResult) error {
 	provider := resolvedProvider(sctx)
 	if !supportsPRTemplates(provider) {
@@ -769,6 +841,9 @@ func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*d
 		return nil
 	}
 	if err := host.Available(sctx.Ctx); err != nil {
+		if pluginContractBroken(err) {
+			return fmt.Errorf("%w: %w", errAttestationWriteFailed, err)
+		}
 		if sctx.Log != nil {
 			sctx.Log(fmt.Sprintf("skipping attestation write: %v", err))
 		}
@@ -776,19 +851,30 @@ func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*d
 	}
 	discovered, err := host.FindPR(sctx.Ctx, branch, "")
 	if err != nil {
-		return fmt.Errorf("%w: find pull request: %v", errAttestationWriteFailed, err)
+		return fmt.Errorf("%w: find pull request: %w", errAttestationWriteFailed, err)
 	}
 	pr, err := bindExistingPR(sctx, host, discovered)
 	if err != nil {
-		return fmt.Errorf("%w: resolve pull request: %v", errAttestationWriteFailed, err)
+		return fmt.Errorf("%w: resolve pull request: %w", errAttestationWriteFailed, err)
 	}
 	if pr == nil {
+		if sctx.Log != nil {
+			sctx.Log("skipping attestation write: no pull request found for this branch")
+		}
 		return nil
 	}
-	if err := restampPRAttestationWithSteps(sctx.Ctx, host, pr, headSHA, steps, sctx.Log); err != nil {
-		return fmt.Errorf("%w: %v", errAttestationWriteFailed, err)
+	if err := restampPRAttestationWithSteps(sctx.Ctx, host, pr, headSHA, steps, sctx.Log, attestationPolicyFrom(sctx)); err != nil {
+		return fmt.Errorf("%w: %w", errAttestationWriteFailed, err)
 	}
 	return nil
+}
+
+func attestationPolicyFrom(sctx *pipeline.StepContext) pipelineAttestationPolicy {
+	policy := pipelineAttestationPolicy{}
+	if sctx != nil && sctx.Config != nil {
+		policy.AllowTestCommandOverride = strings.TrimSpace(sctx.Config.Test.AllowApproveOverFailure)
+	}
+	return policy
 }
 
 // restampPRAttestation re-reads the current PR body, rewrites only the live
@@ -798,15 +884,16 @@ func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*d
 // failed: missing-reader is not a settlement miss. All currently supported
 // providers have readers; this keeps the optional-interface fallback intact.
 func restampPRAttestation(ctx context.Context, host scm.Host, pr *scm.PR, newHeadSHA string, logfn func(string)) error {
-	return restampPRAttestationWithSteps(ctx, host, pr, newHeadSHA, nil, logfn)
+	return restampPRAttestationWithSteps(ctx, host, pr, newHeadSHA, nil, logfn, pipelineAttestationPolicy{})
 }
 
 // restampPRAttestationWithSteps is restampPRAttestation with an explicit step
-// list. A nil steps keeps whatever statuses the existing attestation already
-// carried (rebindPipelineAttestationWithSteps' nil behavior); a non-nil steps
-// replaces them outright. See attestHeadBeforePush for why a caller picks
-// one over the other.
-func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.PR, newHeadSHA string, steps []*db.StepResult, logfn func(string)) error {
+// list and the current trusted attestation policy. A nil steps keeps whatever
+// statuses the existing attestation already carried; a non-nil steps replaces
+// them outright. allow_test_command_override always comes from policy, never
+// from the previous attestation. See attestHeadBeforePush for why a caller
+// picks one steps argument over the other.
+func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.PR, newHeadSHA string, steps []*db.StepResult, logfn func(string), policy pipelineAttestationPolicy) error {
 	reader, ok := host.(scm.PRContentReader)
 	if !ok || pr == nil {
 		if logfn != nil && !ok {
@@ -819,18 +906,24 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 	for attempt := 1; attempt <= attempts; attempt++ {
 		content, err := reader.GetPRContent(ctx, pr)
 		if err == nil {
-			updated, rebound, rebindErr := rebindOwnedPRAttestation(content.Body, newHeadSHA, steps)
+			updated, rebound, rebindErr := rebindOwnedPRAttestation(content.Body, newHeadSHA, steps, policy)
 			if rebindErr != nil {
 				return fmt.Errorf("rebind PR appendix: %w", rebindErr)
 			}
 			// Azure's adapter clamps ordinary descriptions. Owned writes must
 			// fail before that boundary can cut off author text or the digest.
 			if rebound && hasPRAppendixMarkers(updated) {
-				if err := validateOwnedPRBudget(updated, scm.MaxPRBodyChars(host.Provider())); err != nil {
+				if err := validateOwnedPRBudget(updated, scm.HostMaxPRBodyChars(host)); err != nil {
 					return err
 				}
 			}
-			if !rebound || updated == content.Body {
+			if !rebound {
+				if logfn != nil {
+					logfn("skipping attestation rebind: pull request body carries no attestation marker")
+				}
+				return nil
+			}
+			if updated == content.Body {
 				return nil
 			}
 
