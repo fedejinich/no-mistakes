@@ -75,6 +75,12 @@ func newDoctorCmd() *cobra.Command {
 					ok("az            ", "ok")
 				}
 
+				if _, err := exec.LookPath("origin"); err != nil {
+					warn("origin        ", "not found "+sDim.Render("(optional, needed for Cursor Origin PR/CI)"))
+				} else {
+					ok("origin        ", "ok")
+				}
+
 				p, err := paths.New()
 				if err != nil {
 					fail("data directory", fmt.Sprintf("error resolving paths (%v)", err))
@@ -189,7 +195,11 @@ func doctorForgeProfiles(
 	sort.Strings(hosts)
 	allOK := true
 	for _, profileHost := range hosts {
-		remote := "git@" + profileHost + ":no-mistakes/doctor.git"
+		host, owner := config.SplitForgeProfileKey(profileHost)
+		if owner == "" {
+			owner = "no-mistakes"
+		}
+		remote := "git@" + host + ":" + owner + "/doctor.git"
 		resolved, err := forgecontext.Resolve(ctx, config.ForgeProfiles{profileHost: profiles[profileHost]}, remote, "")
 		label := fmt.Sprintf("%-14s", "forge "+profileHost)
 		if err != nil {
