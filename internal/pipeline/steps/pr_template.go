@@ -36,7 +36,7 @@ func supportsPRTemplates(provider scm.Provider) bool {
 		return true
 	}
 	switch provider {
-	case scm.ProviderGitHub, scm.ProviderGitLab, scm.ProviderGitea, scm.ProviderForgejo, scm.ProviderAzureDevOps, scm.ProviderBitbucket:
+	case scm.ProviderGitHub, scm.ProviderGitLab, scm.ProviderGitea, scm.ProviderForgejo, scm.ProviderAzureDevOps, scm.ProviderBitbucket, scm.ProviderOrigin:
 		return true
 	default:
 		return false
@@ -104,6 +104,7 @@ func (s *PRStep) draftTemplateNarrative(sctx *pipeline.StepContext, branch, base
 	if err != nil {
 		return prContent{}, fmt.Errorf("read final branch diff: %w", err)
 	}
+	inventory := prPromptInventory(sctx, paths, baseSHA)
 	// JSON quoting delimits the trusted template without inventing a template
 	// language. It supplies prose instructions/structure, never recorded facts.
 	quoted, _ := json.Marshal(template)
@@ -128,7 +129,7 @@ Trusted repository template (JSON string):
 %s
 
 Final diff paths and statuses:
-%s%s%s`, branch, baseBranch, baseSHA, sctx.Run.HeadSHA, titleRules, scopeRules, quoted, paths, prDraftIntentPromptSection(sctx), executionContextPromptSection(sctx.WorkDir))
+%s%s%s`, branch, baseBranch, baseSHA, sctx.Run.HeadSHA, titleRules, scopeRules, quoted, inventory, prDraftIntentPromptSection(sctx), executionContextPromptSection(sctx.WorkDir))
 	prompt += agent.MemoryFilesRule
 	result, err := sctx.RunAgentContext(sctx.Ctx, agent.RunOpts{Prompt: prompt, CWD: sctx.WorkDir, JSONSchema: templatePRContentSchema, OnChunk: sctx.LogChunk})
 	if err != nil {
@@ -194,16 +195,32 @@ func templateStructureLines(text string) []string {
 }
 
 func (s *PRStep) buildPRAppendix(sctx *pipeline.StepContext, provider scm.Provider) (string, error) {
-	pipelineMD, risk, testing := s.buildPipelineSectionFor(sctx, provider, true)
-	if strings.Count(pipelineMD, pipelineAttestationCommentPrefix) != 1 {
-		return "", fmt.Errorf("cannot publish template narrative without recorded pipeline evidence and attestation")
+	evidence, err := s.recordedPREvidence(sctx, provider)
+	if err != nil {
+		return "", err
 	}
 	parts := []string{}
 	if intent := publicPRIntent(sctx); intent != "" {
 		parts = append(parts, "## Intent\n\n"+neutralizeAttestationMarkers(provider, intent))
 	}
-	if evidence := appendixEvidence(appendixMode(sctx), prBodyFlavorFor(provider), risk, testing, pipelineMD, provider); evidence != "" {
+	if evidence != "" {
 		parts = append(parts, evidence)
 	}
 	return strings.Join(parts, "\n\n"), nil
+}
+
+func (s *PRStep) recordedPREvidence(sctx *pipeline.StepContext, provider scm.Provider) (string, error) {
+	pipelineMD, risk, testing := s.buildPipelineSectionFor(sctx, provider, true)
+	if strings.Count(pipelineMD, pipelineAttestationCommentPrefix) != 1 {
+		return "", fmt.Errorf("cannot publish template narrative without recorded pipeline evidence and attestation")
+	}
+	return appendixEvidence(appendixMode(sctx), prBodyFlavorFor(provider), risk, testing, pipelineMD, provider), nil
+}
+
+// publishKeptDraft stores the ordinary narrative above an owned appendix.
+// A later update refreshes that appendix through the template preservation path.
+func publishKeptDraft(sctx *pipeline.StepContext, title, narrative, evidence string, bodyLimit int) (prContent, error) {
+	narrative = neutralizeAttestationMarkers(resolvedProviderForBody(sctx), stripGeneratedSections(narrative))
+	evidence = appendIssuesSection(evidence, issuesSection(sctx, narrative))
+	return composeOwnedPRContent(prOwnedBody{before: narrative}, title, evidence, bodyLimit, sctx.WorkDir, nmWorktreesRoot())
 }

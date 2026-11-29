@@ -3,8 +3,12 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"path"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -137,7 +141,10 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 			if err != nil {
 				return nil, fmt.Errorf("read existing PR before publication: %w", err)
 			}
-		} else if template != "" {
+		} else if template != "" || keepsPRUpdateText(sctx) {
+			if template == "" {
+				return nil, fmt.Errorf("provider cannot read existing PR content for pr.update_text: keep")
+			}
 			return nil, fmt.Errorf("provider cannot read existing PR content for author-safe template updates")
 		}
 		// Claim after the live read and before composition, so a reattach can
@@ -149,8 +156,12 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		updated := existing
 		// Removing pr.template must not switch an already owned body back to
 		// destructive drafting. Its live author narrative still wins.
-		if template != "" || hasPRAppendixMarkers(live.Body) {
+		// update_text: keep uses that same path when no template is configured.
+		if template != "" || hasPRAppendixMarkers(live.Body) || keepsPRUpdateText(sctx) {
 			if _, err := parsePROwnedBody(live.Body); err != nil {
+				if errors.Is(err, errUnownedLegacyAttestation) && template == "" && keepsPRUpdateText(sctx) {
+					return nil, fmt.Errorf("existing PR has an unowned legacy attestation; explicitly separate its generated evidence from the narrative once before using pr.update_text: keep")
+				}
 				return nil, err
 			}
 			var emptyNarrative string
@@ -225,8 +236,8 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		return nil, err
 	}
 	if created == nil || strings.TrimSpace(created.URL) == "" {
-		if template != "" {
-			return nil, fmt.Errorf("templated PR create returned no readable PR identity")
+		if template != "" || keepsPRUpdateText(sctx) {
+			return nil, fmt.Errorf("%s create returned no readable PR identity", createdBodyOwner(template))
 		}
 		if len(sctx.ClosingIssueRefs) > 0 {
 			return nil, fmt.Errorf("verify closing issues: created pull request identity is unavailable")
@@ -237,17 +248,17 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 	if err := sctx.DB.UpdateRunPRURL(sctx.Run.ID, created.URL); err != nil {
 		slog.Warn("failed to persist PR URL", "run", sctx.Run.ID, "url", created.URL, "err", err)
 	}
-	if template != "" {
+	if template != "" || keepsPRUpdateText(sctx) {
 		reader, ok := host.(scm.PRContentReader)
 		if !ok {
-			return nil, fmt.Errorf("provider cannot verify the created template body")
+			return nil, fmt.Errorf("provider cannot verify the created body for %s", createdBodyOwner(template))
 		}
 		actual, err := reader.GetPRContent(ctx, created)
 		if err != nil {
-			return nil, fmt.Errorf("verify created templated PR: %w", err)
+			return nil, fmt.Errorf("verify created PR for %s: %w", createdBodyOwner(template), err)
 		}
 		if actual.Body != content.Body {
-			return nil, fmt.Errorf("created PR body differs from the proposed template and evidence; refusing successful publication")
+			return nil, fmt.Errorf("created PR body differs from the proposed %s and evidence; refusing successful publication", createdBodyOwner(template))
 		}
 	}
 	if err := verifyClosingIssues(ctx, host, created, sctx); err != nil {
@@ -435,36 +446,64 @@ func (s *PRStep) buildPRContent(sctx *pipeline.StepContext, branch, baseBranch, 
 		}
 		narrative := neutralizeAttestationMarkers(provider, content.Body)
 		appendix = appendIssuesSection(appendix, issuesSection(sctx, narrative))
-		return composeOwnedPRContent(prOwnedBody{before: narrative}, content.Title, appendix, bodyLimit)
+		return composeOwnedPRContent(prOwnedBody{before: narrative}, content.Title, appendix, bodyLimit, sctx.WorkDir, nmWorktreesRoot())
 	}
 	content, err := s.draftPRContent(sctx, branch, baseBranch, baseSHA, provider, bodyLimit)
 	if err != nil {
 		return prContent{}, err
 	}
-	return redactPRContent(content), nil
+	// A kept draft is already an owned body. Redacting it again would change
+	// bytes the integrity guard just stamped.
+	if keepsPRUpdateText(sctx) {
+		return content, nil
+	}
+	redacted := redactPRContent(content, sctx.WorkDir, nmWorktreesRoot())
+	// Component text is cleaned before it is budgeted, so redaction should not
+	// grow the body. If it does, the body was never fitted to the limit: refuse
+	// rather than send one the provider rejects or truncates.
+	if len(redacted.Body) > len(content.Body) {
+		if err := validateOwnedPRBudget(redacted.Body, bodyLimit); err != nil {
+			return prContent{}, err
+		}
+	}
+	return redacted, nil
 }
 
-// redactPRContent removes the operator's home directory from the content about
-// to be published. Ordinary drafts call it after length caps; the placeholder
-// never grows a path. Owned composition calls it before its integrity guard
-// and non-truncating size check so publication cannot invalidate that guard.
-func redactPRContent(content prContent) prContent {
-	content.Title = safepath.RedactText(content.Title)
-	content.Body = safepath.RedactText(content.Body)
+// redactPRContent removes the run worktree paths, the operator's home
+// directory, and the control characters gh rewrites on read, from the content
+// about to be published.
+// Ordinary drafts call it after length caps; neither step grows the text. Owned
+// composition calls it before its integrity guard and non-truncating size check
+// so publication cannot invalidate that guard.
+func redactPRContent(content prContent, runWorktree, worktreesRoot string) prContent {
+	content.Title = safepath.RedactText(safepath.RedactWorktrees(neutralizePRControls(content.Title), runWorktree, worktreesRoot))
+	content.Body = safepath.RedactText(safepath.RedactWorktrees(neutralizePRControls(content.Body), runWorktree, worktreesRoot))
 	return content
 }
 
 func (s *PRStep) draftPRContent(sctx *pipeline.StepContext, branch, baseBranch, baseSHA string, provider scm.Provider, bodyLimit int) (prContent, error) {
 	ctx := sctx.Ctx
 	diffStat, _ := git.Run(ctx, sctx.WorkDir, "diff", "--stat", baseSHA+".."+sctx.Run.HeadSHA)
+	if len(diffStat) > maxPRPromptInventoryBytes {
+		diffStat, _ = git.Run(ctx, sctx.WorkDir, "diff", "--shortstat", baseSHA+".."+sctx.Run.HeadSHA)
+	}
 	finalDiff, err := git.Run(ctx, sctx.WorkDir, "diff", "--name-status", baseSHA+".."+sctx.Run.HeadSHA)
 	if err != nil {
 		return prContent{}, fmt.Errorf("read final branch diff: %w", err)
 	}
-	pipelineMD, riskLine, testingMD := s.buildPipelineSection(sctx, provider)
-	if marker := extractPipelineAttestationMarker(pipelineMD); marker != "" &&
-		((bodyLimit > 0 && scm.PRBodyLen(marker) > bodyLimit) || len(marker) > maxPullRequestBodyBytes) {
-		return prContent{}, fmt.Errorf("pipeline attestation exceeds PR body limit")
+	inventory := prPromptInventory(sctx, finalDiff, baseSHA)
+	var pipelineMD, riskLine, testingMD, keptEvidence string
+	if keepsPRUpdateText(sctx) {
+		keptEvidence, err = s.buildPRAppendix(sctx, provider)
+		if err != nil {
+			return prContent{}, err
+		}
+	} else {
+		pipelineMD, riskLine, testingMD = s.buildPipelineSection(sctx, provider)
+		if marker := extractPipelineAttestationMarker(pipelineMD); marker != "" &&
+			((bodyLimit > 0 && scm.PRBodyLen(marker) > bodyLimit) || len(marker) > maxPullRequestBodyBytes) {
+			return prContent{}, fmt.Errorf("pipeline attestation exceeds PR body limit")
+		}
 	}
 
 	titleRules := prTitlePromptRules(sctx)
@@ -489,7 +528,7 @@ Diff stat:
 %s
 
 Final diff paths and statuses:
-%s%s%s`, branch, baseSHA, sctx.Run.HeadSHA, baseBranch, titleRules, scopeRules, diffStat, finalDiff, prDraftIntentPromptSection(sctx), executionContextPromptSection(sctx.WorkDir))
+%s%s%s`, branch, baseSHA, sctx.Run.HeadSHA, baseBranch, titleRules, scopeRules, diffStat, inventory, prDraftIntentPromptSection(sctx), executionContextPromptSection(sctx.WorkDir))
 
 	prompt += prBodyBudgetPromptSection(bodyLimit)
 	prompt += agent.MemoryFilesRule
@@ -502,7 +541,7 @@ Final diff paths and statuses:
 	})
 	if err != nil {
 		slog.Warn("agent failed for PR content, using fallback", "error", err)
-		fallback, fallbackErr := fallbackPRContent(sctx, finalDiff, riskLine, testingMD, pipelineMD, bodyLimit, provider)
+		fallback, fallbackErr := s.fallbackPRContent(sctx, finalDiff, riskLine, testingMD, pipelineMD, keptEvidence, bodyLimit, provider)
 		return fallback, fallbackErr
 	}
 
@@ -523,13 +562,16 @@ Final diff paths and statuses:
 				if content.Title != originalTitle {
 					slog.Warn("normalized agent PR title", "from", originalTitle, "to", content.Title)
 				}
+				if keepsPRUpdateText(sctx) {
+					return publishKeptDraft(sctx, content.Title, content.Body, keptEvidence, bodyLimit)
+				}
 				content.Body = assembleDraftPRBody(sctx, content.Body, riskLine, testingMD, pipelineMD, bodyLimit, provider)
 				return content, nil
 			}
 		}
 	}
 
-	return fallbackPRContent(sctx, finalDiff, riskLine, testingMD, pipelineMD, bodyLimit, provider)
+	return s.fallbackPRContent(sctx, finalDiff, riskLine, testingMD, pipelineMD, keptEvidence, bodyLimit, provider)
 }
 
 func (s *PRStep) draftConfiguredPRTitle(sctx *pipeline.StepContext, branch, baseBranch, baseSHA string) (string, error) {
@@ -537,6 +579,7 @@ func (s *PRStep) draftConfiguredPRTitle(sctx *pipeline.StepContext, branch, base
 	if err != nil {
 		return "", fmt.Errorf("read final branch diff for PR title: %w", err)
 	}
+	inventory := prPromptInventory(sctx, paths, baseSHA)
 	prompt := fmt.Sprintf(`Draft only the bare concise pull request title text for the full final branch delta.
 
 Context:
@@ -552,7 +595,7 @@ Rules:
 - Do not invent behavior.
 
 Final diff paths and statuses:
-%s%s%s`, branch, baseSHA, sctx.Run.HeadSHA, baseBranch, paths, prDraftIntentPromptSection(sctx), executionContextPromptSection(sctx.WorkDir))
+%s%s%s`, branch, baseSHA, sctx.Run.HeadSHA, baseBranch, inventory, prDraftIntentPromptSection(sctx), executionContextPromptSection(sctx.WorkDir))
 	prompt += agent.MemoryFilesRule
 	result, err := sctx.RunAgentContext(sctx.Ctx, agent.RunOpts{
 		Prompt:     prompt,
@@ -572,6 +615,129 @@ Final diff paths and statuses:
 		return "", err
 	}
 	return title, nil
+}
+
+const maxPRPromptInventoryBytes = 8 * 1024
+
+func prPromptInventory(sctx *pipeline.StepContext, raw, baseSHA string) string {
+	if len(raw) <= maxPRPromptInventoryBytes {
+		return raw
+	}
+	type inventoryLine struct {
+		text   string
+		anchor bool
+	}
+	type inventoryGroup struct {
+		name        string
+		lines       []inventoryLine
+		directories map[string]bool
+		shown       int
+		listed      bool
+		anchor      bool
+	}
+	var groups []*inventoryGroup
+	byName := map[string]*inventoryGroup{}
+	statuses := map[string]int{}
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	for _, line := range lines {
+		fields := strings.Split(line, "\t")
+		entry := inventoryLine{text: line, anchor: true}
+		name := ""
+		if len(fields) >= 2 && fields[0] != "" {
+			name = fields[len(fields)-1]
+			if unquoted, err := strconv.Unquote(name); err == nil {
+				name = unquoted
+			}
+			entry.anchor = fields[0] != "A" || len(fields) > 2
+			statuses[fields[0][:1]]++
+		}
+		directory := path.Dir(name)
+		root := strings.Split(directory, "/")[0]
+		group := byName[root]
+		if group == nil {
+			group = &inventoryGroup{name: root, directories: map[string]bool{}}
+			byName[root] = group
+			groups = append(groups, group)
+		}
+		group.anchor = group.anchor || entry.anchor
+		group.directories[directory] = true
+		group.lines = append(group.lines, entry)
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].anchor != groups[j].anchor {
+			return groups[i].anchor
+		}
+		return groups[i].name < groups[j].name
+	})
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+	const headerFormat = "%d inventory lines: %d shown, %d omitted for length. Directory counts (top-level groups): %d total, %d listed, %d omitted.\n"
+	const groupFormat = "- %q: %d changed, %d shown, %d omitted across %d directories\n"
+	metadataBytes, rowBytes, listed, omittedEntries, omittedDirectories := 0, 0, 0, 0, 0
+	for _, group := range groups {
+		maxRowBytes := len(fmt.Sprintf(groupFormat, group.name, len(group.lines), len(group.lines), len(group.lines), len(group.directories)))
+		if metadataBytes+maxRowBytes <= 2048 {
+			group.listed = true
+			metadataBytes += maxRowBytes
+			rowBytes += len(fmt.Sprintf(groupFormat, group.name, len(group.lines), 0, len(group.lines), len(group.directories)))
+			listed++
+		} else {
+			omittedEntries += len(group.lines)
+			omittedDirectories += len(group.directories)
+		}
+	}
+	metadata := fmt.Sprintf("Unlisted groups contain %d changed entries across %d directories. Recover their full names and statuses with the commands below.\n", omittedEntries, omittedDirectories)
+	metadata += fmt.Sprintf("Change totals: A=%d M=%d D=%d R=%d C=%d T=%d U=%d\n", statuses["A"], statuses["M"], statuses["D"], statuses["R"], statuses["C"], statuses["T"], statuses["U"])
+	metadata += "This summary omits entries only for length and does not classify them as generated. Inspect the complete delta before drafting when the summary is insufficient.\nStatus/rename, modified-file and sparse-group anchors, then bounded samples:\n"
+	dir, delta := quote(sctx.WorkDir), quote(baseSHA+".."+sctx.Run.HeadSHA)
+	recovery := fmt.Sprintf("\n\nRecover the complete inventory and full diff in a POSIX shell:\ngit -C %s diff --name-status %s --\ngit -C %s diff %s --", dir, delta, dir, delta)
+	inventoryBytes := len(fmt.Sprintf(headerFormat, len(lines), 0, len(lines), len(groups), listed, len(groups)-listed)) + rowBytes + len(metadata) + len(recovery)
+	// Only these decimal counts and the sample grow during selection. Account
+	// for digit boundaries exactly, without rendering the whole inventory.
+	countBytes := func(shown, total int) int {
+		return len(strconv.Itoa(shown)) + len(strconv.Itoa(total-shown))
+	}
+	var sample []string
+	for _, anchors := range []bool{true, false} {
+		samples := 0
+		for _, group := range groups {
+			groupSamples := 0
+			for _, entry := range group.lines {
+				if (entry.anchor || len(group.lines) <= 2) != anchors {
+					continue
+				}
+				if !anchors && (samples >= 40 || groupSamples >= 2) {
+					continue
+				}
+				addedBytes := len(entry.text) + countBytes(len(sample)+1, len(lines)) - countBytes(len(sample), len(lines))
+				if len(sample) > 0 {
+					addedBytes++ // separator between sample lines
+				}
+				if group.listed {
+					addedBytes += countBytes(group.shown+1, len(group.lines)) - countBytes(group.shown, len(group.lines))
+				}
+				if inventoryBytes+addedBytes > maxPRPromptInventoryBytes {
+					continue
+				}
+				sample = append(sample, entry.text)
+				group.shown++
+				inventoryBytes += addedBytes
+				samples++
+				groupSamples++
+			}
+		}
+	}
+	var b strings.Builder
+	b.Grow(inventoryBytes)
+	fmt.Fprintf(&b, headerFormat, len(lines), len(sample), len(lines)-len(sample), len(groups), listed, len(groups)-listed)
+	for _, group := range groups {
+		if group.listed {
+			fmt.Fprintf(&b, groupFormat, group.name, len(group.lines), group.shown, len(group.lines)-group.shown, len(group.directories))
+		}
+	}
+	b.WriteString(metadata)
+	b.WriteString(strings.Join(sample, "\n"))
+	b.WriteString(recovery)
+	return b.String()
 }
 
 func prTitlePromptRules(sctx *pipeline.StepContext) string {
@@ -620,7 +786,7 @@ func (s *PRStep) buildPipelineSectionFor(sctx *pipeline.StepContext, provider sc
 
 	rounds := make(map[string][]*db.StepRound, len(steps))
 	for _, sr := range steps {
-		r, err := sctx.DB.GetRoundsByStep(sr.ID)
+		r, err := sctx.DB.GetRoundsByStep(sr.RoundsStepID())
 		if err != nil {
 			slog.Warn("failed to query rounds for step", "step", sr.StepName, "error", err)
 			continue
@@ -645,7 +811,11 @@ func (s *PRStep) buildPipelineSectionFor(sctx *pipeline.StepContext, provider sc
 	if owned && provider == scm.ProviderBitbucket && pipelineMD != "" {
 		pipelineMD += "\n\n```text\n" + buildPipelineAttestationWithPolicy(steps, rounds, sctx.Run.HeadSHA, policy) + "\n```"
 	}
-	testingMD = buildPRTestingSummary(steps, rounds, sctx.Repo.UpstreamURL, sctx.Run.HeadSHA, sctx.WorkDir, testEvidenceDir(sctx), publishRunEvidence(sctx), provider, s.attachRunEvidenceMedia(sctx, provider, steps, rounds))
+	compact := true
+	if sctx.Config != nil {
+		compact = sctx.Config.Test.Evidence.Compact
+	}
+	testingMD = buildPRTestingSummary(steps, rounds, sctx.Repo.UpstreamURL, sctx.Run.HeadSHA, sctx.WorkDir, testEvidenceDir(sctx), publishRunEvidence(sctx), provider, s.attachRunEvidenceMedia(sctx, provider, steps, rounds), compact)
 	return pipelineMD, riskLine, testingMD
 }
 
@@ -1528,7 +1698,7 @@ func prependIntentSection(body string, sctx *pipeline.StepContext) string {
 	return section + "\n\n" + body
 }
 
-func fallbackPRContent(sctx *pipeline.StepContext, finalDiff, riskLine, testingMD, pipelineMD string, bodyLimit int, provider scm.Provider) (prContent, error) {
+func (s *PRStep) fallbackPRContent(sctx *pipeline.StepContext, finalDiff, riskLine, testingMD, pipelineMD, keptEvidence string, bodyLimit int, provider scm.Provider) (prContent, error) {
 	title, err := renderPRTitle(sctx, "update pull request")
 	if err != nil {
 		return prContent{}, err
@@ -1539,9 +1709,23 @@ func fallbackPRContent(sctx *pipeline.StepContext, finalDiff, riskLine, testingM
 		body = "## What Changed\n\nFinal diff unavailable; no complete scope summary was generated."
 	}
 	body = neutralizeAttestationMarkers(provider, body)
+	if keepsPRUpdateText(sctx) {
+		return publishKeptDraft(sctx, title, body, keptEvidence, bodyLimit)
+	}
 	body = assembleDraftPRBody(sctx, body, riskLine, testingMD, pipelineMD, bodyLimit, provider)
 	return prContent{
 		Title: title,
 		Body:  body,
 	}, nil
+}
+
+func createdBodyOwner(template string) string {
+	if template != "" {
+		return "pr.template"
+	}
+	return "pr.update_text: keep"
+}
+
+func keepsPRUpdateText(sctx *pipeline.StepContext) bool {
+	return sctx != nil && sctx.Config != nil && sctx.Config.PR.KeepsUpdateText()
 }
